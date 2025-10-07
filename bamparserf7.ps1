@@ -525,7 +525,7 @@ $ContenidoHtml = @'
         <div class="container">
             <div class="footer-content">
                 <div class="footer-info">
-                    © 2024 Forensic Analysis Tool • @bloodlustf7
+                    © 2025 Forensic Analysis Tool • @bloodlustf7
                 </div>
                 <div class="footer-links">
                     <a href="https://github.com/lostinmythoughtss" class="footer-link" target="_blank">GitHub</a>
