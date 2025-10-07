@@ -10,149 +10,159 @@ Write-Host @"
 ██████  ██   ██ ██      ██     ██      ██   ██ ██   ██ ███████ ███████ ██   ██ 
 "@ -ForegroundColor Red
 Write-Host ""
-Write-Host "                                                                                           made by @bloodlustf7"
+Write-Host "                                                                                    Professional Forensic Tool | @bloodlustf7"
 Write-Host ""
 
-if (-NOT ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole] "Administrator"))  
-{  
-  Write-Warning "This script requires Administrator privileges. Please run as Administrator."
-  exit
+# Admin check
+if (-NOT ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole] "Administrator")) {  
+    Write-Host " [!] Administrator privileges required" -ForegroundColor Red
+    Write-Host " [!] Please run as Administrator" -ForegroundColor Yellow
+    exit
 }
 
-function Get-OldestConnectTime {
-    $oldestLogon = Get-CimInstance -ClassName Win32_LogonSession | 
-        Where-Object {$_.LogonType -eq 2 -or $_.LogonType -eq 10} | 
-        Sort-Object -Property StartTime | 
-        Select-Object -First 1
-    if ($oldestLogon) {
+Write-Host " [~] Initializing BAM Analysis..." -ForegroundColor Cyan
+
+function Get-SessionStartTime {
+    try {
+        $oldestLogon = Get-CimInstance -ClassName Win32_LogonSession | 
+            Where-Object {$_.LogonType -eq 2 -or $_.LogonType -eq 10} | 
+            Sort-Object -Property StartTime | 
+            Select-Object -First 1
         return $oldestLogon.StartTime
-    } else {
+    } catch {
         return $null
     }
 }
 
-function Get-DeviceMappings {
-    $DynAssembly = New-Object System.Reflection.AssemblyName('SysUtils')
-    $AssemblyBuilder = [AppDomain]::CurrentDomain.DefineDynamicAssembly($DynAssembly, [Reflection.Emit.AssemblyBuilderAccess]::Run)
-    $ModuleBuilder = $AssemblyBuilder.DefineDynamicModule('SysUtils', $False)
-    $TypeBuilder = $ModuleBuilder.DefineType('Kernel32', 'Public, Class')
-    $PInvokeMethod = $TypeBuilder.DefinePInvokeMethod('QueryDosDevice', 'kernel32.dll', ([Reflection.MethodAttributes]::Public -bor [Reflection.MethodAttributes]::Static), [Reflection.CallingConventions]::Standard, [UInt32], [Type[]]@([String], [Text.StringBuilder], [UInt32]), [Runtime.InteropServices.CallingConvention]::Winapi, [Runtime.InteropServices.CharSet]::Auto)
-    $DllImportConstructor = [Runtime.InteropServices.DllImportAttribute].GetConstructor(@([String]))
-    $SetLastError = [Runtime.InteropServices.DllImportAttribute].GetField('SetLastError')
-    $SetLastErrorCustomAttribute = New-Object Reflection.Emit.CustomAttributeBuilder($DllImportConstructor, @('kernel32.dll'), [Reflection.FieldInfo[]]@($SetLastError), @($true))
-    $PInvokeMethod.SetCustomAttribute($SetLastErrorCustomAttribute)
-    $Kernel32 = $TypeBuilder.CreateType()
-    $Max = 65536
-    $StringBuilder = New-Object System.Text.StringBuilder($Max)
-    $driveMappings = Get-WmiObject Win32_Volume | Where-Object { $_.DriveLetter } | ForEach-Object {
-        $ReturnLength = $Kernel32::QueryDosDevice($_.DriveLetter, $StringBuilder, $Max)
-        if ($ReturnLength) {
-            @{
-                DriveLetter = $_.DriveLetter
-                DevicePath = $StringBuilder.ToString().ToLower()
+function Get-DriveMappings {
+    try {
+        Add-Type -TypeDefinition @"
+            using System;
+            using System.Runtime.InteropServices;
+            using System.Text;
+            
+            public class Kernel32 {
+                [DllImport("kernel32.dll", SetLastError=true)]
+                public static extern uint QueryDosDevice(string lpDeviceName, StringBuilder lpTargetPath, uint ucchMax);
+            }
+"@
+
+        $MaxPath = 65536
+        $StringBuilder = New-Object System.Text.StringBuilder($MaxPath)
+        $driveMappings = @()
+        
+        Get-WmiObject Win32_Volume | Where-Object { $_.DriveLetter } | ForEach-Object {
+            $returnLength = [Kernel32]::QueryDosDevice($_.DriveLetter, $StringBuilder, $MaxPath)
+            if ($returnLength -gt 0) {
+                $driveMappings += @{
+                    DriveLetter = $_.DriveLetter
+                    DevicePath = $StringBuilder.ToString().ToLower()
+                }
             }
         }
+        return $driveMappings
+    } catch {
+        return @()
     }
-    return $driveMappings
 }
 
-function Convert-DevicePathToDriveLetter {
-    param (
-        [string]$DevicePath,
-        $DeviceMappings
-    )
-    foreach ($mapping in $DeviceMappings) {
-        if ($DevicePath -like ($mapping.DevicePath + "*")) {
-            return $DevicePath -replace [regex]::Escape($mapping.DevicePath), $mapping.DriveLetter
+function ConvertTo-DrivePath {
+    param ([string]$DevicePath, $DriveMappings)
+    
+    foreach ($mapping in $DriveMappings) {
+        if ($DevicePath.StartsWith($mapping.DevicePath)) {
+            return $DevicePath.Replace($mapping.DevicePath, $mapping.DriveLetter)
         }
     }
     return $DevicePath
 }
 
-function Get-FileSignature {
-    param (
-        [string]$FilePath
-    )
-    if (Test-Path $FilePath) {
+function Get-CodeSignature {
+    param ([string]$FilePath)
+    
+    if (-not (Test-Path $FilePath)) {
+        return "File Missing"
+    }
+    
+    try {
         $signature = Get-AuthenticodeSignature -FilePath $FilePath
-        if ($signature.Status -eq 'Valid') {
-            if ($signature.SignerCertificate.Subject -like "*Manthe Industries, LLC*") {
-                return "Not signed (vapeclient)"
+        switch ($signature.Status) {
+            'Valid' {
+                if ($signature.SignerCertificate.Subject -match "Manthe Industries|Slinkware") {
+                    return "Unsigned (Cheat Client)"
+                }
+                return "Verified"
             }
-            if ($signature.SignerCertificate.Subject -like "*Slinkware*") {
-                return "Not signed (slinky)"
-            } else {
-                return "Signed"
-            }
-        } else {
-            return "Not signed"
+            'NotSigned' { return "Unsigned" }
+            default { return "Invalid Signature" }
         }
-    } else {
-        return "Deleted"
+    } catch {
+        return "Check Failed"
     }
 }
 
-$oldestConnectTime = Get-OldestConnectTime
-
-$deviceMappings = Get-DeviceMappings
+# Initialize analysis
+Write-Host " [~] Gathering system information..." -ForegroundColor Cyan
+$sessionStart = Get-SessionStartTime
+$driveMaps = Get-DriveMappings
 
 $ErrorActionPreference = 'SilentlyContinue'
 
-if (!(Get-PSDrive -Name HKLM -PSProvider Registry)){
-    Try{New-PSDrive -Name HKLM -PSProvider Registry -Root HKEY_LOCAL_MACHINE}
-    Catch{}
+# Ensure registry access
+if (-not (Get-PSDrive -Name HKLM -PSProvider Registry -ErrorAction SilentlyContinue)) {
+    New-PSDrive -Name HKLM -PSProvider Registry -Root HKEY_LOCAL_MACHINE | Out-Null
 }
 
-$bv = ("bam", "bam\State")
-$Users = @()
-foreach($ii in $bv){
-    $Users += Get-ChildItem -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$($ii)\UserSettings\" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty PSChildName
+# Collect user SIDs from BAM
+Write-Host " [~] Scanning BAM registry entries..." -ForegroundColor Cyan
+$bamPaths = @("bam", "bam\State")
+$userSIDs = @()
+
+foreach ($path in $bamPaths) {
+    $fullPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$path\UserSettings\"
+    if (Test-Path $fullPath) {
+        $userSIDs += Get-ChildItem -Path $fullPath -ErrorAction SilentlyContinue | Select-Object -ExpandProperty PSChildName
+    }
 }
 
-if ($Users.Count -eq 0) {
-    Write-Host "No BAM entries found. This system may not be compatible."
+if ($userSIDs.Count -eq 0) {
+    Write-Host " [!] No BAM entries found" -ForegroundColor Red
     exit
 }
 
-$rpath = @("HKLM:\SYSTEM\CurrentControlSet\Services\bam\","HKLM:\SYSTEM\CurrentControlSet\Services\bam\state\")
+# Get timezone information
+$timeBias = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation" -ErrorAction SilentlyContinue).ActiveTimeBias
 
-$UserTime = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation" -ErrorAction SilentlyContinue).TimeZoneKeyName
-$UserBias = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation" -ErrorAction SilentlyContinue).ActiveTimeBias
-$UserDay = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation" -ErrorAction SilentlyContinue).DaylightBias
+# Process BAM entries
+Write-Host " [~] Processing execution data..." -ForegroundColor Cyan
+$bamData = @()
 
-$Bam = @()
-Foreach ($Sid in $Users) {
-    foreach($rp in $rpath){
-        $BamItems = Get-Item -Path "$($rp)UserSettings\$Sid" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Property
+foreach ($sid in $userSIDs) {
+    foreach ($registryPath in @("HKLM:\SYSTEM\CurrentControlSet\Services\bam\", "HKLM:\SYSTEM\CurrentControlSet\Services\bam\state\")) {
+        $userPath = "$registryPath\UserSettings\$sid"
         
-        Try{
-            $objSID = New-Object System.Security.Principal.SecurityIdentifier($Sid)
-            $User = $objSID.Translate( [System.Security.Principal.NTAccount]) 
-            $User = $User.Value
-        }
-        Catch{$User=""}
-        
-        ForEach ($Item in $BamItems){
-            $Key = Get-ItemProperty -Path "$($rp)UserSettings\$Sid" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty $Item
-    
-            If($key.length -eq 24){
-                $Hex=[System.BitConverter]::ToString($key[7..0]) -replace "-",""
-                $Bias = -([convert]::ToInt32([Convert]::ToString($UserBias,2),2))
-                $TimeUser = (Get-Date ([DateTime]::FromFileTimeUtc([Convert]::ToInt64($Hex, 16))).addminutes($Bias) -Format "yyyy-MM-dd HH:mm:ss") 
+        if (Test-Path $userPath) {
+            $properties = Get-ItemProperty -Path $userPath -ErrorAction SilentlyContinue
+            $propertyNames = $properties.PSObject.Properties | Where-Object { $_.Name -notlike "PS*" } | Select-Object -ExpandProperty Name
+            
+            foreach ($property in $propertyNames) {
+                $keyData = $properties.$property
                 
-                if ([DateTime]::ParseExact($TimeUser, "yyyy-MM-dd HH:mm:ss", $null) -ge $oldestConnectTime) {
-                    $f = if((((split-path -path $item) | ConvertFrom-String -Delimiter "\\").P3)-match '\d{1}')
-                    {Split-path -leaf ($item).TrimStart()} else {$item}
+                if ($keyData.Length -eq 24) {
+                    $timestampHex = [System.BitConverter]::ToString($keyData[7..0]) -replace "-",""
+                    $executionTime = [DateTime]::FromFileTimeUtc([Convert]::ToInt64($timestampHex, 16)).AddMinutes(-$timeBias)
                     
-                    $path = Convert-DevicePathToDriveLetter -DevicePath $item -DeviceMappings $deviceMappings
-                    
-                    $signature = Get-FileSignature -FilePath $path
-                    
-                    $Bam += [PSCustomObject]@{
-                        'Last Execution User Time' = $TimeUser
-                        Path = $path
-                        'Digital Signature' = $signature
-                        'File Name' = $f
+                    if ($executionTime -ge $sessionStart) {
+                        $filePath = ConvertTo-DrivePath -DevicePath $property -DriveMappings $driveMaps
+                        $fileName = Split-Path $filePath -Leaf
+                        $signatureStatus = Get-CodeSignature -FilePath $filePath
+                        
+                        $bamData += [PSCustomObject]@{
+                            Timestamp = $executionTime.ToString("yyyy-MM-dd HH:mm:ss")
+                            FilePath = $filePath
+                            Signature = $signatureStatus
+                            FileName = $fileName
+                        }
                     }
                 }
             }
@@ -162,330 +172,577 @@ Foreach ($Sid in $Users) {
 
 $ErrorActionPreference = 'Continue'
 
-$ContenidoHtml = @'
+Write-Host " [+] Analysis complete: $($bamData.Count) entries found" -ForegroundColor Green
+
+# Generate professional HTML report
+$htmlReport = @"
 <!DOCTYPE html>
 <html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>BAM Signature</title>
-    <link
-      href="https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;700&display=swap"
-      rel="stylesheet"
-    />
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>BAM Analysis Report | F7 Forensics</title>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
     <style>
-      :root {
-        --background-color: #000000;
-        --surface-color: #1a1a1a;
-        --primary-color: #ff0000;
-        --text-color: #ffffff;
-        --hover-color: #cc0000;
-      }
-      body {
-        font-family: "Roboto", sans-serif;
-        background-color: var(--background-color);
-        color: var(--text-color);
-        margin: 0;
-        padding: 0px 20px;
-        transition: all 0.1s ease;
-      }
-      .ascii-art {
-        color: var(--primary-color);
-        text-align: center;
-        font-family: monospace;
-        white-space: pre;
-        margin: 20px 0;
-        line-height: 1.2;
-      }
-      .credits {
-        text-align: center;
-        color: var(--primary-color);
-        margin-bottom: 20px;
-      }
-      .search-container {
-        position: fixed;
-        top: 180px;
-        left: 20px;
-        right: 20px;
-        z-index: 1000;
-        background-color: var(--surface-color);
-        padding: 15px;
-        border-radius: 8px;
-        box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
-      }
-      #search {
-        width: calc(100% - 30px);
-        padding: 10px 15px;
-        border: none;
-        border-radius: 4px;
-        background-color: var(--background-color);
-        color: var(--text-color);
-        font-family: "Roboto", sans-serif;
-        transition: all 0.1s ease;
-      }
-      #search:hover {
-        outline: none;
-        box-shadow: 0 0 0 2px #ff0000d8;
-      }
-      #search:focus {
-        outline: none;
-        box-shadow: 0 0 0 2px var(--primary-color);
-      }
-      table {
-        width: 100%;
-        border-collapse: separate;
-        border-spacing: 0 8px;
-        margin-top: 250px;
-      }
-      th,
-      td {
-        padding: 15px;
-        text-align: left;
-        transition: all 0.24s ease;
-      }
-      th {
-        background-color: var(--surface-color);
-        color: var(--primary-color);
-        font-weight: 700;
-        text-transform: uppercase;
-        letter-spacing: 1px;
-        cursor: pointer;
-        position: relative;
-      }
-      th:hover {
-        background-color: var(--hover-color);
-        color: var(--background-color);
-      }
-      th.asc::after,
-      th.desc::after {
-        position: absolute;
-        right: 8px;
-        top: 50%;
-        transform: translateY(-50%);
-        font-size: 0.8em;
-      }
-      th.asc::after {
-        content: "▲";
-      }
-      th.desc::after {
-        content: "▼";
-      }
-      tr {
-        background-color: var(--surface-color);
-        transition: all 0.24s ease;
-      }
-      tr:hover {
-        transform: translateY(-2px);
-        scale: 1.013;
-        box-shadow: 0 4px 12px rgba(255, 0, 0, 0.2);
-      }
-      @keyframes fadeIn {
-        from {
-          opacity: 0;
-          transform: translateY(20px);
+        :root {
+            --bg-primary: #0a0a0a;
+            --bg-secondary: #1a1a1a;
+            --bg-tertiary: #2a2a2a;
+            --accent-red: #dc2626;
+            --accent-red-light: #ef4444;
+            --text-primary: #ffffff;
+            --text-secondary: #a3a3a3;
+            --text-muted: #737373;
+            --border: #404040;
+            --success: #16a34a;
+            --warning: #eab308;
+            --danger: #dc2626;
         }
-        to {
-          opacity: 1;
-          transform: translateY(0);
+
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
         }
-      }
-      .fade-in {
-        /* animation: fadeIn 0.15s ease-out; */
-      }
-html, body {
-  height: 100%;
-  margin: 0;
-}
 
-body {
-  display: flex;
-  flex-direction: column;
-}
+        body {
+            font-family: 'Inter', sans-serif;
+            background: var(--bg-primary);
+            color: var(--text-primary);
+            line-height: 1.6;
+            min-height: 100vh;
+        }
 
-main {
-  flex: 1;
-}
+        .container {
+            max-width: 1400px;
+            margin: 0 auto;
+            padding: 0 20px;
+        }
 
-footer {
-  text-align: center;
-  font-size: 0.9em;
-  color: var(--text-color);
-  display: flex;
-  justify-content: space-between;
-  width: 100%;
-  background-color: var(--background-color);
-  padding: 10px 0;
-}
+        .header {
+            background: var(--bg-secondary);
+            border-bottom: 1px solid var(--border);
+            padding: 2rem 0;
+            text-align: center;
+        }
 
-footer a {
-  color: var(--primary-color);
-  text-decoration: none;
-  position: relative;
-  transition: color 0.18s ease-in-out;
-}
+        .logo {
+            font-family: 'Courier New', monospace;
+            color: var(--accent-red);
+            font-size: 0.9rem;
+            line-height: 1.4;
+            margin-bottom: 1rem;
+            white-space: pre;
+        }
 
-footer a:hover {
-  color: #ff3333;
-}
+        .title {
+            font-size: 2rem;
+            font-weight: 700;
+            margin-bottom: 0.5rem;
+            background: linear-gradient(135deg, var(--accent-red), var(--accent-red-light));
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
 
-footer a::after {
-  content: "";
-  position: absolute;
-  width: 100%;
-  height: 2px;
-  background-color: #ff3333;
-  color: #ff3333;
-  bottom: -1px;
-  left: 0;
-  transform: scaleX(0);
-  transform-origin: right;
-  transition: transform 0.18s ease-in-out;
-}
+        .subtitle {
+            color: var(--text-secondary);
+            font-size: 1rem;
+            font-weight: 400;
+        }
 
-footer a:hover::after {
-  transform: scaleX(1);
-  transform-origin: left;
-}
+        .stats-bar {
+            background: var(--bg-secondary);
+            padding: 1rem 0;
+            border-bottom: 1px solid var(--border);
+        }
 
+        .stats-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 1rem;
+        }
 
+        .stat-card {
+            background: var(--bg-tertiary);
+            padding: 1rem;
+            border-radius: 8px;
+            text-align: center;
+            border-left: 4px solid var(--accent-red);
+        }
+
+        .stat-number {
+            font-size: 1.5rem;
+            font-weight: 700;
+            color: var(--accent-red);
+        }
+
+        .stat-label {
+            font-size: 0.875rem;
+            color: var(--text-secondary);
+            margin-top: 0.25rem;
+        }
+
+        .controls {
+            padding: 1.5rem 0;
+            background: var(--bg-secondary);
+            border-bottom: 1px solid var(--border);
+        }
+
+        .search-box {
+            position: relative;
+            max-width: 400px;
+            margin: 0 auto;
+        }
+
+        .search-input {
+            width: 100%;
+            padding: 0.75rem 1rem 0.75rem 2.5rem;
+            background: var(--bg-primary);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            color: var(--text-primary);
+            font-size: 0.875rem;
+            transition: all 0.2s;
+        }
+
+        .search-input:focus {
+            outline: none;
+            border-color: var(--accent-red);
+            box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.1);
+        }
+
+        .search-icon {
+            position: absolute;
+            left: 1rem;
+            top: 50%;
+            transform: translateY(-50%);
+            color: var(--text-muted);
+        }
+
+        .table-container {
+            padding: 2rem 0;
+        }
+
+        .data-table {
+            width: 100%;
+            background: var(--bg-secondary);
+            border-radius: 12px;
+            overflow: hidden;
+            border: 1px solid var(--border);
+        }
+
+        .table-header {
+            background: var(--bg-tertiary);
+            border-bottom: 1px solid var(--border);
+        }
+
+        .table-header-row {
+            display: grid;
+            grid-template-columns: 180px 1fr 150px 200px;
+            gap: 1px;
+        }
+
+        .table-header-cell {
+            padding: 1rem;
+            font-weight: 600;
+            font-size: 0.875rem;
+            color: var(--accent-red);
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            cursor: pointer;
+            user-select: none;
+            transition: background 0.2s;
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+        }
+
+        .table-header-cell:hover {
+            background: var(--bg-primary);
+        }
+
+        .table-header-cell.sorted::after {
+            content: '↕';
+            font-size: 0.75rem;
+        }
+
+        .table-header-cell.asc::after {
+            content: '↑';
+        }
+
+        .table-header-cell.desc::after {
+            content: '↓';
+        }
+
+        .table-body {
+            max-height: 600px;
+            overflow-y: auto;
+        }
+
+        .table-row {
+            display: grid;
+            grid-template-columns: 180px 1fr 150px 200px;
+            gap: 1px;
+            border-bottom: 1px solid var(--border);
+            transition: background 0.2s;
+        }
+
+        .table-row:hover {
+            background: var(--bg-tertiary);
+        }
+
+        .table-cell {
+            padding: 1rem;
+            font-size: 0.875rem;
+            display: flex;
+            align-items: center;
+        }
+
+        .timestamp {
+            color: var(--text-primary);
+            font-family: 'Courier New', monospace;
+            font-size: 0.8rem;
+        }
+
+        .file-path {
+            color: var(--text-primary);
+            word-break: break-all;
+        }
+
+        .file-name {
+            color: var(--text-secondary);
+            font-weight: 500;
+        }
+
+        .signature {
+            padding: 0.25rem 0.75rem;
+            border-radius: 20px;
+            font-size: 0.75rem;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+        }
+
+        .signature-verified {
+            background: rgba(22, 163, 74, 0.2);
+            color: var(--success);
+            border: 1px solid var(--success);
+        }
+
+        .signature-unsigned {
+            background: rgba(234, 179, 8, 0.2);
+            color: var(--warning);
+            border: 1px solid var(--warning);
+        }
+
+        .signature-cheat {
+            background: rgba(220, 38, 38, 0.2);
+            color: var(--danger);
+            border: 1px solid var(--danger);
+        }
+
+        .signature-missing {
+            background: rgba(115, 115, 115, 0.2);
+            color: var(--text-muted);
+            border: 1px solid var(--text-muted);
+        }
+
+        .footer {
+            background: var(--bg-secondary);
+            border-top: 1px solid var(--border);
+            padding: 1.5rem 0;
+            margin-top: 2rem;
+        }
+
+        .footer-content {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 1rem;
+        }
+
+        .footer-info {
+            color: var(--text-secondary);
+            font-size: 0.875rem;
+        }
+
+        .footer-links {
+            display: flex;
+            gap: 1.5rem;
+        }
+
+        .footer-link {
+            color: var(--accent-red);
+            text-decoration: none;
+            font-size: 0.875rem;
+            font-weight: 500;
+            transition: color 0.2s;
+        }
+
+        .footer-link:hover {
+            color: var(--accent-red-light);
+        }
+
+        .no-data {
+            text-align: center;
+            padding: 3rem;
+            color: var(--text-muted);
+            font-size: 1rem;
+        }
+
+        @media (max-width: 768px) {
+            .table-header-row,
+            .table-row {
+                grid-template-columns: 150px 1fr 120px 150px;
+            }
+            
+            .container {
+                padding: 0 15px;
+            }
+            
+            .title {
+                font-size: 1.5rem;
+            }
+            
+            .footer-content {
+                flex-direction: column;
+                text-align: center;
+            }
+        }
     </style>
-  </head>
- <body>
-  <main>
-    <div class="ascii-art fade-in">
- ██████   █████  ███    ███     ██████   █████  ██████  ███████ ███████ ██████  
+</head>
+<body>
+    <div class="header">
+        <div class="container">
+            <div class="logo">██████   █████  ███    ███     ██████   █████  ██████  ███████ ███████ ██████  
 ██   ██ ██   ██ ████  ████     ██   ██ ██   ██ ██   ██ ██      ██      ██   ██ 
 ██████  ███████ ██ ████ ██     ██████  ███████ ██████  ███████ █████   ██████  
 ██   ██ ██   ██ ██  ██  ██     ██      ██   ██ ██   ██      ██ ██      ██   ██ 
-██████  ██   ██ ██      ██     ██      ██   ██ ██   ██ ███████ ███████ ██   ██ 
-    </div>
-    <div class="credits fade-in">made by @bloodlustf7</div>
-
-    <div class="search-container fade-in">
-      <input type="text" id="search" placeholder="Search..." />
+██████  ██   ██ ██      ██     ██      ██   ██ ██   ██ ███████ ███████ ██   ██</div>
+            <h1 class="title">BAM Execution Analysis</h1>
+            <p class="subtitle">Professional Forensic Tool • Powered by F7 Security</p>
+        </div>
     </div>
 
-    <table id="entriesTable" class="fade-in">
-      <thead>
-        <tr>
-          <th data-sort="time">Last Execution</th>
-          <th data-sort="path">Path</th>
-          <th data-sort="signature">Digital Signature</th>
-          <th data-sort="fileName">File Name</th>
-        </tr>
-      </thead>
-      <tbody></tbody>
-    </table>
-  </main>
+    <div class="stats-bar">
+        <div class="container">
+            <div class="stats-grid">
+                <div class="stat-card">
+                    <div class="stat-number" id="totalEntries">0</div>
+                    <div class="stat-label">Total Entries</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-number" id="verifiedFiles">0</div>
+                    <div class="stat-label">Verified Files</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-number" id="unsignedFiles">0</div>
+                    <div class="stat-label">Unsigned Files</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-number" id="suspiciousFiles">0</div>
+                    <div class="stat-label">Suspicious Files</div>
+                </div>
+            </div>
+        </div>
+    </div>
 
-  <footer class="fade-in">
-    Made by @bloodlustf7
-    <a href="https://discordapp.com/users/1357122264595693739" target="_blank">Discord</a>
-    <a href="https://github.com/lostinmythoughtss" target="_blank">Github</a>
-  </footer>
+    <div class="controls">
+        <div class="container">
+            <div class="search-box">
+                <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor">
+                    <path d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/>
+                </svg>
+                <input type="text" class="search-input" id="searchInput" placeholder="Search files, paths, or signatures...">
+            </div>
+        </div>
+    </div>
 
+    <div class="table-container">
+        <div class="container">
+            <div class="data-table">
+                <div class="table-header">
+                    <div class="table-header-row">
+                        <div class="table-header-cell" data-sort="timestamp">Execution Time</div>
+                        <div class="table-header-cell" data-sort="filePath">File Path</div>
+                        <div class="table-header-cell" data-sort="signature">Signature Status</div>
+                        <div class="table-header-cell" data-sort="fileName">File Name</div>
+                    </div>
+                </div>
+                <div class="table-body" id="tableBody">
+                    <!-- Data will be populated by JavaScript -->
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="footer">
+        <div class="container">
+            <div class="footer-content">
+                <div class="footer-info">
+                    © 2024 F7 Security • Professional Forensic Analysis
+                </div>
+                <div class="footer-links">
+                    <a href="https://github.com/lostinmythoughtss" class="footer-link" target="_blank">GitHub</a>
+                    <a href="https://discord.gg/force7" class="footer-link" target="_blank">Discord</a>
+                    <span class="footer-link">@bloodlustf7</span>
+                </div>
+            </div>
+        </div>
+    </div>
 
     <script>
-      const entries = [
-'@
+        const entries = [
+"@
 
-foreach ($entry in $Bam) {
-    $escapedTime = $entry.'Last Execution User Time'.Replace("\", "\\")
-    $escapedPath = $entry.Path.Replace("\", "\\")
-    $escapedSignature = $entry.'Digital Signature'.Replace("\", "\\")
-    $escapedFileName = $entry.'File Name'.Replace("\", "\\")
-    $ContenidoHtml += @"
-        {
-          time: "$escapedTime",
-          path: "$escapedPath",
-          signature: "$escapedSignature",
-          fileName: "$escapedFileName"
-        },
+foreach ($entry in $bamData) {
+    $escapedTime = $entry.Timestamp.Replace("\", "\\")
+    $escapedPath = $entry.FilePath.Replace("\", "\\")
+    $escapedSignature = $entry.Signature.Replace("\", "\\")
+    $escapedFileName = $entry.FileName.Replace("\", "\\")
+    
+    $htmlReport += @"
+            {
+                timestamp: "$escapedTime",
+                filePath: "$escapedPath",
+                signature: "$escapedSignature",
+                fileName: "$escapedFileName"
+            },
 "@
 }
 
-$ContenidoHtml += @'
-      ];
+$htmlReport += @"
+        ];
 
-      let currentSort = { column: "time", direction: "asc" };
-
-      function populateTable(data) {
-        const tbody = document.querySelector("#entriesTable tbody");
-        tbody.innerHTML = "";
-        data.forEach((entry, index) => {
-          const row = document.createElement("tr");
-          row.className = "fade-in";
-          row.style.animationDelay = `${index * 0.1}s`;
-          row.innerHTML = `
-                    <td>${entry.time}</td>
-                    <td>${entry.path}</td>
-                    <td>${entry.signature}</td>
-                    <td>${entry.fileName}</td>
-                `;
-          tbody.appendChild(row);
-        });
-      }
-
-      function applyFilters() {
+        let currentSort = { field: 'timestamp', direction: 'desc' };
         let filteredEntries = [...entries];
-        const searchTerm = document
-          .getElementById("search")
-          .value.toLowerCase();
 
-        filteredEntries = filteredEntries.filter((entry) =>
-          Object.values(entry).some((value) =>
-            value.toLowerCase().includes(searchTerm)
-          )
-        );
+        function getSignatureClass(signature) {
+            if (signature.includes('Verified')) return 'signature-verified';
+            if (signature.includes('Cheat')) return 'signature-cheat';
+            if (signature.includes('Unsigned')) return 'signature-unsigned';
+            return 'signature-missing';
+        }
 
-        filteredEntries.sort((a, b) => {
-          const aValue = a[currentSort.column];
-          const bValue = b[currentSort.column];
-          if (currentSort.direction === "asc") {
-            return aValue.localeCompare(bValue);
-          } else {
-            return bValue.localeCompare(aValue);
-          }
+        function updateStats() {
+            const total = filteredEntries.length;
+            const verified = filteredEntries.filter(e => e.signature.includes('Verified')).length;
+            const unsigned = filteredEntries.filter(e => e.signature.includes('Unsigned') && !e.signature.includes('Cheat')).length;
+            const suspicious = filteredEntries.filter(e => e.signature.includes('Cheat') || e.signature.includes('Missing')).length;
+
+            document.getElementById('totalEntries').textContent = total;
+            document.getElementById('verifiedFiles').textContent = verified;
+            document.getElementById('unsignedFiles').textContent = unsigned;
+            document.getElementById('suspiciousFiles').textContent = suspicious;
+        }
+
+        function renderTable() {
+            const tableBody = document.getElementById('tableBody');
+            
+            if (filteredEntries.length === 0) {
+                tableBody.innerHTML = '<div class="no-data">No entries match your search criteria</div>';
+                updateStats();
+                return;
+            }
+
+            tableBody.innerHTML = filteredEntries.map(entry => `
+                <div class="table-row">
+                    <div class="table-cell timestamp">${entry.timestamp}</div>
+                    <div class="table-cell file-path">${entry.filePath}</div>
+                    <div class="table-cell">
+                        <span class="signature ${getSignatureClass(entry.signature)}">${entry.signature}</span>
+                    </div>
+                    <div class="table-cell file-name">${entry.fileName}</div>
+                </div>
+            `).join('');
+
+            updateStats();
+        }
+
+        function sortEntries(field, direction) {
+            filteredEntries.sort((a, b) => {
+                let aValue = a[field];
+                let bValue = b[field];
+                
+                if (field === 'timestamp') {
+                    aValue = new Date(aValue);
+                    bValue = new Date(bValue);
+                } else {
+                    aValue = aValue.toLowerCase();
+                    bValue = bValue.toLowerCase();
+                }
+                
+                if (aValue < bValue) return direction === 'asc' ? -1 : 1;
+                if (aValue > bValue) return direction === 'asc' ? 1 : -1;
+                return 0;
+            });
+        }
+
+        function applySort(field) {
+            if (currentSort.field === field) {
+                currentSort.direction = currentSort.direction === 'asc' ? 'desc' : 'asc';
+            } else {
+                currentSort.field = field;
+                currentSort.direction = 'asc';
+            }
+            
+            document.querySelectorAll('.table-header-cell').forEach(cell => {
+                cell.classList.remove('sorted', 'asc', 'desc');
+            });
+            
+            const currentCell = document.querySelector(`[data-sort="${field}"]`);
+            currentCell.classList.add('sorted', currentSort.direction);
+            
+            sortEntries(currentSort.field, currentSort.direction);
+            renderTable();
+        }
+
+        function applySearch() {
+            const searchTerm = document.getElementById('searchInput').value.toLowerCase();
+            
+            if (searchTerm) {
+                filteredEntries = entries.filter(entry => 
+                    Object.values(entry).some(value => 
+                        value.toLowerCase().includes(searchTerm)
+                    )
+                );
+            } else {
+                filteredEntries = [...entries];
+            }
+            
+            sortEntries(currentSort.field, currentSort.direction);
+            renderTable();
+        }
+
+        // Initialize
+        document.addEventListener('DOMContentLoaded', () => {
+            document.querySelectorAll('.table-header-cell').forEach(cell => {
+                cell.addEventListener('click', () => {
+                    applySort(cell.dataset.sort);
+                });
+            });
+
+            document.getElementById('searchInput').addEventListener('input', applySearch);
+            
+            // Initial sort and render
+            applySort('timestamp');
         });
-
-        populateTable(filteredEntries);
-        updateSortIndicators();
-      }
-
-      function updateSortIndicators() {
-        document.querySelectorAll("th").forEach((th) => {
-          th.classList.remove("asc", "desc");
-          if (th.dataset.sort === currentSort.column) {
-            th.classList.add(currentSort.direction);
-          }
-        });
-      }
-
-      document.getElementById("search").addEventListener("input", applyFilters);
-
-      document.querySelectorAll("th[data-sort]").forEach((th) => {
-        th.addEventListener("click", () => {
-          const column = th.dataset.sort;
-          if (currentSort.column === column) {
-            currentSort.direction =
-              currentSort.direction === "asc" ? "desc" : "asc";
-          } else {
-            currentSort.column = column;
-            currentSort.direction = "asc";
-          }
-          applyFilters();
-        });
-      });
-
-      applyFilters();
     </script>
-  </body>
+</body>
 </html>
-'@
+"@
 
+# Save and open report
+$reportPath = Join-Path $env:TEMP "F7_BAM_Analysis_$(Get-Date -Format 'yyyyMMdd_HHmmss').html"
+$htmlReport | Out-File -FilePath $reportPath -Encoding UTF8
 
-$htmlFilePath = Join-Path $env:TEMP "BAMKeyEntries.html"
-$ContenidoHtml | Out-File -FilePath $htmlFilePath -Encoding UTF8
+Write-Host " [+] Report generated: $reportPath" -ForegroundColor Green
+Write-Host " [~] Opening report..." -ForegroundColor Cyan
 
+Start-Process $reportPath
 
-Start-Process $htmlFilePath
+Write-Host ""
+Write-Host " [✓] Analysis complete" -ForegroundColor Green
+Write-Host " [i] Report saved to: $reportPath" -ForegroundColor Yellow
+Write-Host ""
